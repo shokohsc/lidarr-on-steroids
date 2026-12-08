@@ -64,22 +64,22 @@ update_arl() {
     log "Updating indexer"
     old=$(apiCall "GET" "indexer" | jq '.[] | select(.name=="Deemix")' 2>/dev/null)
     if [ -z "$old" ]; then
-        value=$(jq -c '.fields[1].value='"$arl"'' /etc/autoconfig/POST_indexer.json)
+        value=$(jq -c --arg arl "$arl" '.fields[1].value = $arl' /etc/autoconfig/POST_indexer.json)
         apiCallSilent "POST" "indexer" "$value"
     else
         id=$(echo "$old" | jq '.id')
-        value=$(echo "$old" | jq -c '.fields[1].value='"$arl"'')
+        value=$(echo "$old" | jq -c --arg arl "$arl" '.fields[1].value = $arl')
         apiCallSilent "PUT" "indexer/$id" "$value"
     fi
 
     log "Updating download client"
     old=$(apiCall "GET" "downloadclient" | jq '.[] | select(.name=="Deemix")' 2>/dev/null)
     if [ -z "$old" ]; then
-        value=$(jq -c '.fields[4].value='"$arl"'' /etc/autoconfig/POST_downloadclient.json)
+        value=$(jq -c --arg arl "$arl" '.fields[4].value = $arl' /etc/autoconfig/POST_downloadclient.json)
         apiCallSilent "POST" "downloadclient" "$value"
     else
         id=$(echo "$old" | jq '.id')
-        value=$(echo "$old" | jq -c '.fields[4].value='"$arl"'')
+        value=$(echo "$old" | jq -c --arg arl "$arl" '.fields[4].value = $arl')
         apiCallSilent "PUT" "downloadclient/$id" "$value"
     fi
 }
