@@ -5,7 +5,19 @@ services:
     image: youegraillot/lidarr-on-steroids
     build:
       context: .
+    # Rootless + read-only root filesystem, everything writable is a volume.
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     environment:
+      - PUID=1000
+      - PGID=1000
+      - AUTOCONFIG=true
       - FLAC2CUSTOM_ARGS=-a "-vn -c:a libopus -b:a 64k" -e .opus -r '\.mp3$$'
     ports:
       - "8686:8686" # Lidarr web UI

@@ -1,13 +1,23 @@
-FROM --platform=$TARGETPLATFORM docker.io/library/node:21-alpine as deemix
+# syntax=docker/dockerfile:1.7
+
+# ---------------------------------------------------------------------------
+# Deemix server build stage
+# ---------------------------------------------------------------------------
+FROM --platform=$TARGETPLATFORM docker.io/library/node:21-alpine AS deemix
 
 ARG TARGETPLATFORM
 ARG BUILDPLATFORM
+# deemix-gui is frozen upstream; pin the last main commit for reproducible builds.
+ARG DEEMIX_GUI_REPO=https://gitlab.com/RemixDev/deemix-gui.git
+ARG DEEMIX_GUI_COMMIT=5d447b6035d9771757db9340da87a0375606971f
 
 RUN echo "Building for TARGETPLATFORM=$TARGETPLATFORM | BUILDPLATFORM=$BUILDPLATFORM"
-RUN apk add --no-cache git jq python3 make gcc musl-dev g++ && \
-    rm -rf /var/lib/apt/lists/*
-RUN git clone --recurse-submodules https://gitlab.com/RemixDev/deemix-gui.git
-WORKDIR deemix-gui
+RUN apk add --no-cache git jq python3 make gcc musl-dev g++
+RUN git clone "${DEEMIX_GUI_REPO}" /deemix-gui && \
+    cd /deemix-gui && \
+    git checkout "${DEEMIX_GUI_COMMIT}" && \
+    git submodule update --init --recursive
+WORKDIR /deemix-gui
 RUN case "$TARGETPLATFORM" in \
         "linux/amd64") \
             jq '.pkg.targets = ["node16-alpine-x64"]' ./server/package.json > tmp-json ;; \
@@ -23,35 +33,56 @@ RUN sed -i 's/const channelData = await dz.gw.get_page(channelName)/let channelD
 RUN yarn dist-server
 RUN mv /deemix-gui/dist/deemix-server /deemix-server
 
+# ---------------------------------------------------------------------------
+# Runtime image
+#
+# Based on the latest plugin-enabled Lidarr build. We intentionally do NOT use
+# the s6-overlay from the base image: the original s6 setup runs as root,
+# rewrites /etc and /usr at boot and therefore cannot run with a read-only root
+# filesystem or as an arbitrary non-root user. Instead our own supervisor starts
+# Lidarr and Deemix directly as UID/GID 1000 and only writes to mounted volumes.
+# ---------------------------------------------------------------------------
+FROM ghcr.io/hotio/lidarr:pr-plugins
 
-FROM ghcr.io/hotio/lidarr:pr-plugins-2.5.2.4317
+LABEL maintainer="youegraillot" \
+      org.opencontainers.image.source="https://github.com/youegraillot/lidarr-on-steroids" \
+      org.opencontainers.image.description="Lidarr with Deemix, rootless and read-only filesystem friendly"
 
-LABEL maintainer="youegraillot"
+ENV DEEMIX_SINGLE_USER=true \
+    AUTOCONFIG=true \
+    CLEAN_DOWNLOADS=true \
+    PUID=1000 \
+    PGID=1000 \
+    UMASK=022 \
+    CONFIG_DIR=/config \
+    HOME=/config
 
-ENV DEEMIX_SINGLE_USER=true
-ENV AUTOCONFIG=true
-ENV CLEAN_DOWNLOADS=true
-ENV PUID=1000
-ENV PGID=1000
+# ffmpeg for conversion, inotify-tools for the ARL watcher, tini-free (bash reaps)
+RUN apk add --no-cache ffmpeg inotify-tools && \
+    rm -rf /var/cache/apk/*
 
-# flac2mp3
-RUN apk add --no-cache ffmpeg && \
-    rm -rf /var/lib/apt/lists/*
-COPY lidarr-flac2mp3/root/usr /usr
+# flac2mp3 / flac2custom conversion scripts
+COPY lidarr-flac2mp3/root/usr/local/bin/ /usr/local/bin/
 
 # deemix
 COPY --from=deemix /deemix-server /deemix-server
-RUN chmod +x /deemix-server
-VOLUME ["/config_deemix", "/downloads"]
-EXPOSE 6595
 
-# arl-watch
-RUN apk add --no-cache inotify-tools && \
-    rm -rf /var/lib/apt/lists/*
+# rootless supervisor + autoconfig + clean-downloads + default deemix config
+COPY root/usr/local/bin/entrypoint.sh /usr/local/bin/entrypoint.sh
+COPY root/usr/local/bin/autoconfig.sh /usr/local/bin/autoconfig.sh
+COPY root/usr/local/bin/clean-downloads.sh /usr/local/bin/clean-downloads.sh
+COPY root/etc/autoconfig/ /etc/autoconfig/
+COPY root/etc/deemix/config.json /etc/deemix/config.json
 
-COPY root /
-RUN chmod +x /etc/services.d/*/run && \
-    chmod +x /usr/local/bin/*.sh
+RUN chmod 0755 /deemix-server /usr/local/bin/*.sh && \
+    mkdir -p /config /config_deemix /downloads /music /tmp && \
+    chown -R 1000:1000 /config /config_deemix /downloads /music && \
+    chmod 0775 /config /config_deemix /downloads /music
 
-VOLUME ["/config", "/music"]
+# Run as the unprivileged user baked into the base image.
+USER 1000:1000
+
+VOLUME ["/config", "/config_deemix", "/downloads", "/music"]
 EXPOSE 6595 8686
+
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

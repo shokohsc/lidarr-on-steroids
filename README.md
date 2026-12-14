@@ -10,18 +10,40 @@ This repository bundles a modded version of Lidarr and Deemix into a docker imag
   - Native Deemix integration as an indexer and downloader for Lidarr
   - Automatic Lidarr and Deemix configuration
   - Automatic conversion from any format with ffmpeg
-  - Podman compatibility with rootless mode
+  - Rootless by default (runs as UID/GID `1000`)
+  - Compatible with a **read-only root filesystem** (Kubernetes restricted Pod Security, Docker `--read-only`)
 
 This allows an easy deployment, with the advantage of having a direct control over Deemix indexing and downloader capacities into Lidarr :
 
 !["Lidarr indexers"](https://github.com/youegraillot/lidarr-on-steroids/raw/main/.assets/lidarr-indexers.png "Lidarr indexers")
+
+## Rootless / read-only notes
+
+The original image relied on the s6-overlay init from the base image. That init
+runs as root, rewrites `/etc` and `/usr` at boot and drops privileges per
+service, which is incompatible with `runAsNonRoot` and
+`readOnlyRootFilesystem`. This image replaces it with a small supervisor
+(`/usr/local/bin/entrypoint.sh`) that:
+
+  - runs as UID/GID `1000` (the base image `USER` is already `1000:1000`);
+  - starts Lidarr and Deemix directly as that user;
+  - seeds the Deemix config and runs the autoconfiguration in-process;
+  - only writes to the mounted volumes (`/config`, `/config_deemix`,
+    `/downloads`, `/music`) and to `/tmp`.
+
+The only writable path outside the data volumes is `/tmp`. Mount a `tmpfs` or an
+`emptyDir` there when using a read-only root filesystem.
+
+The image is built on the **latest plugin-enabled Lidarr** build
+(`ghcr.io/hotio/lidarr:pr-plugins`) and compiles **Deemix** from the last
+upstream deemix-gui commit (`5d447b60`). Pin the image by digest in production.
 
 ## Usage
 
 ### Parameters
 
 | Parameter | Function |
-| :----: | --- |
+| :----: | :--- |
 | `-p 8686` | Lidarr WebUI |
 | `-p 6595` | Deemix WebUI |
 | `-e PUID=1000` | for UserID |
@@ -39,6 +61,11 @@ This allows an easy deployment, with the advantage of having a direct control ov
 ```sh
 docker run \
   --name lidarr \
+  --user 1000:1000 \
+  --read-only \
+  --tmpfs /tmp \
+  --cap-drop ALL \
+  --security-opt no-new-privileges:true \
   -p 8686:8686 \
   -p 6595:6595 \
   -v <path>:/config \
@@ -57,6 +84,14 @@ services:
   lidarr:
     image: youegraillot/lidarr-on-steroids
     restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "8686:8686" # Lidarr web UI
       - "6595:6595" # Deemix web UI
@@ -67,11 +102,47 @@ services:
       - <path>:/music
 ```
 
+### Kubernetes (restricted Pod Security)
+
+```yaml
+spec:
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    fsGroupChangePolicy: OnRootMismatch
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: lidarr-on-steroids
+      image: ghcr.io/<owner>/lidarr-on-steroids@sha256:<digest>
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        runAsNonRoot: true
+        capabilities:
+          drop: [ALL]
+      volumeMounts:
+        - { name: config, mountPath: /config }
+        - { name: config-deemix, mountPath: /config_deemix }
+        - { name: downloads, mountPath: /downloads }
+        - { name: music, mountPath: /music }
+        - { name: tmp, mountPath: /tmp }
+  volumes:
+    - { name: config, persistentVolumeClaim: { claimName: config } }
+    - { name: config-deemix, persistentVolumeClaim: { claimName: config-deemix } }
+    - { name: downloads, nfs: { server: <nfs>, path: /lidarr } }
+    - { name: music, nfs: { server: <nfs>, path: /lidarr } }
+    - { name: tmp, emptyDir: {} }
+```
+
 ## Automatic configuration
 
 Deemix comes with optimal settings allowing Lidarr integration, in particular regarding the folder structure ("createCDFolder" is required for this to work). `DEEMIX_SINGLE_USER` environment variable is also set to `true` to allow the `setup` script to read the corresponding ARL.
 
-The `setup` service will install the Deemix plugin. This requires Lidarr to be restarted once.
+The `setup` step installs the Deemix plugin. This requires Lidarr to be restarted
+once; the supervisor restarts Lidarr in place (no container restart needed).
 
 In `AUTOCONFIG` mode (default), the only manual manipulation you'll only have to fill your Deezer credentials in Deemix web UI (port [6595](http://localhost:6595) by default). Once the `/config_deemix/login.json` is filled with the resulting ARL, the `setup` will be able to create the following :
   - /music root folder if no other root folder is configured
